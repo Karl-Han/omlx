@@ -19,14 +19,15 @@ from omlx_cuda_helper.families.inkling2.stage import load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
 FIXTURE = Path(__file__).parents[3] / "tests/fixtures/prefill_contract/inkling2"
+LOOP_FIXTURE = FIXTURE.with_name("inkling2_loop")
 pytestmark = pytest.mark.skipif(
     not FIXTURE.exists(), reason="the oMLX contract fixture is not next to this tree"
 )
 
 
-def _case():
-    meta = json.loads((FIXTURE / "meta.json").read_text())
-    data = np.load(FIXTURE / "case.npz")
+def _case(fixture=FIXTURE):
+    meta = json.loads((fixture / "meta.json").read_text())
+    data = np.load(fixture / "case.npz")
     arrays = {name: (data[name], dtype) for name, dtype, _, _ in meta["manifest"]}
     return meta, arrays
 
@@ -35,11 +36,11 @@ def _group(arrays, tag):
     return {n[len(tag) :]: v for n, v in arrays.items() if n.startswith(tag)}
 
 
-def _replay(bounds, capture=None, model=FIXTURE / "model"):
+def _replay(bounds, capture=None, model=FIXTURE / "model", fixture=FIXTURE):
     """The fixture's chunks through stages cut at ``bounds``. Yields each
     chunk's index, the boundary at the end of the job's layers, the state of
     the whole chain and what the stages captured for ``capture``."""
-    meta, arrays = _case()
+    meta, arrays = _case(fixture)
     k, sizes, skip = meta["layers"], meta["sizes"], meta["prefix_chunks"]
     assert meta["contract"] == inkling2.CONTRACT
     stages = [load_stage(model, a, b) for a, b in zip(bounds, bounds[1:])]
@@ -97,6 +98,16 @@ def _assert_matches(got, want, meta, tag):
 def test_stages_reproduce_the_contract_fixture(bounds):
     meta, arrays = _case()
     for index, boundary, state, _ in _replay(bounds):
+        _assert_matches(boundary, _group(arrays, f"b{index}:"), meta, f"b{index}:")
+        _assert_matches(state, _group(arrays, f"s{index}:"), meta, f"s{index}:")
+
+
+@pytest.mark.parametrize("bounds", [(0, 6), (0, 2, 6), (0, 3, 6)])
+def test_stages_reproduce_the_looped_contract_fixture(bounds):
+    # The helper's layers carry loop weights that only later passes use.
+    meta, arrays = _case(LOOP_FIXTURE)
+    replay = _replay(bounds, model=LOOP_FIXTURE / "model", fixture=LOOP_FIXTURE)
+    for index, boundary, state, _ in replay:
         _assert_matches(boundary, _group(arrays, f"b{index}:"), meta, f"b{index}:")
         _assert_matches(state, _group(arrays, f"s{index}:"), meta, f"s{index}:")
 

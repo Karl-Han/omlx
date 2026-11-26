@@ -27,6 +27,9 @@ FAMILIES: dict[str, Family] = {
     "deepseek_v41": Family(1, "omlx_cuda_helper.families.deepseek_v41", oqh=1),
     "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5", oqh=1),
     "inkling2": Family(1, "omlx_cuda_helper.families.inkling2"),
+    # Looped Inkling 2 (Mini): a helper runs only loop pass 0's first layers,
+    # which are the plain family's.
+    "inkling2_loop": Family(1, "omlx_cuda_helper.families.inkling2"),
 }
 
 
