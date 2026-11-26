@@ -252,3 +252,90 @@ class Inkling2Adapter(StageAdapter):
 
     def load_prefix(self, cache: list, state: Arrays) -> None:
         self.apply_state(cache, len(windows.visits(cache)), state)
+
+
+def _loop_core_end(model_path: str | Path) -> int:
+    import json
+
+    config = json.loads((Path(model_path).expanduser() / "config.json").read_text())
+    text = config.get("text_config") or config
+    return int(text["loop_config"]["core_end"])
+
+
+class Inkling2LoopAdapter(Inkling2Adapter):
+    """Looped Inkling 2 (``inkling2_loop``, Inkling 2 Mini): the helper runs
+    the first ``k`` layer visits, ``k`` <= ``core_end``.
+
+    Those visits are layers ``0 … k-1`` in loop pass 0, which run with no
+    message bank, exactly as in a plain model, so the helper and the wire are
+    the plain family's. This Mac rebuilds the loop's restart point (the
+    prelude) from ``blk.<core_start>`` and the blocks below it, and runs every
+    later visit, the extra passes included.
+    """
+
+    model_types = ("inkling2_loop",)
+
+    def memory_plan(self, model_path: str | Path) -> tuple[int, list[int]]:
+        shared, per_layer = super().memory_plan(model_path)
+        return shared, per_layer[: _loop_core_end(model_path)]
+
+    def split_limit(self, n_layers: int) -> int:
+        # memory_plan already stops at core_end, and the visits from core_end
+        # on (the later passes and the coda) stay on this Mac.
+        return n_layers
+
+    def layer_work(self, lm: Any) -> list[float]:
+        # One entry per visit: work[:k] is the helper's share, work[k:] this
+        # Mac's, later passes included.
+        return [1.0] * len(lm.model._schedule)
+
+    def keep_first(self, lm: Any, k: int) -> None:
+        super().keep_first(lm, k)
+        # The first k <= core_end visits are a plain model's first k layers.
+        lm.model._core_start = None
+
+    def run_rest(
+        self,
+        prefill: Callable[..., Any],
+        lm: Any,
+        cache: list,
+        tokens: mx.array,
+        k: int,
+        boundary: Arrays,
+        state: Arrays,
+        capture: Capture | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        model = lm.model
+        schedule, core = model._schedule, model._core_start
+        below = sorted(int(n[4:]) for n in boundary if n.startswith("blk."))
+        blocks = [_unit_rms(boundary[f"blk.{i}"]) for i in below]
+        h = boundary["h"]
+        prelude = None
+        if k > core:
+            # Layer core_start is a block boundary: what entered it is the
+            # prelude output, and the blocks below it are the prelude's.
+            prelude = (boundary[f"blk.{core}"], blocks[: sum(i < core for i in below)])
+        visits = model.visit_caches(cache)
+        bank = None
+        for visit in range(k, len(schedule)):
+            idx, loop_pass = schedule[visit]
+            if idx == core and prelude is None:
+                prelude = (h, list(blocks))
+            elif idx == core:
+                # As Model.__call__: the next pass restarts from the prelude,
+                # and the blocks the last pass wrote become its message bank.
+                bank = (blocks[len(prelude[1]) + 1 :], _unit_rms(h))
+                h, blocks = prelude[0], list(prelude[1])
+            if capture is not None:
+                capture.take(visit, h)
+            h = model.layers[idx](
+                h, blocks, cache=visits[visit], bank=bank if loop_pass else None
+            )
+        end = len(schedule)
+        if capture is not None and end in capture.layers:
+            rows = slice(capture.start, None)
+            sources = [b[:, rows] for b in blocks]
+            x = model.final_input(sources, _unit_rms(h[:, rows]))[:, :, 0]
+            capture.out[end] = model.norm(x).astype(h.dtype)
+        return None

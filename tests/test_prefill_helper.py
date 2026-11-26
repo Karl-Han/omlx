@@ -2035,12 +2035,13 @@ def _inkling2():
     return lm
 
 
-def _inkling2_contract():
+def _inkling2_contract(**loop):
     """Eight narrower layers (the helper takes NVFP4 0-5 and MXFP8 6) with
     norm gains near one and NVFP4 block scales and tensor amax of the size the
     checkpoint ships. 32 experts take the router kernel; MLX CUDA's NVFP4
     matmul is exact from 64 inputs per row on."""
     lm = _inkling2_tiny(
+        **loop,
         formats=("nvfp4",) * 6 + ("mxfp8",) * 2,
         hidden_size=64,
         head_dim=16,
@@ -2081,6 +2082,37 @@ def _inkling2_state(cache):
 def test_inkling2_split_matches_whole_model(k, prefix):
     ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 30)))
     _split_matches(INKLING2, _inkling2, ids, [20, 10], k, prefix, _inkling2_state)
+
+
+INKLING2_LOOP = adapter_for("inkling2_loop")
+
+
+def _inkling2_loop():
+    """Eight layers, blocks of two; layers 2-5 run three times per token."""
+    lm = _inkling2_tiny(
+        formats=("nvfp4",) * 4 + ("mxfp8",) * 4,
+        n_layers_per_attn_res_block=2,
+        local_layer_ids=[0, 1, 2, 4, 5, 6],
+        loop_config={"core_start": 2, "core_end": 6, "num_passes": 3, "gate_rank": 4},
+    )
+    mx.eval(lm.parameters())
+    return lm
+
+
+def test_inkling2_loop_adapter_is_registered():
+    assert INKLING2_LOOP is not None and INKLING2_LOOP is not INKLING2
+    assert INKLING2_LOOP.split_limit(18) == 18
+    assert len(INKLING2_LOOP.layer_work(_inkling2_loop())) == 2 + 3 * 4 + 2
+
+
+@pytest.mark.parametrize(
+    "k,prefix", [(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (3, 1), (6, 1)]
+)
+def test_inkling2_loop_split_matches_whole_model(k, prefix):
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 30)))
+    _split_matches(
+        INKLING2_LOOP, _inkling2_loop, ids, [20, 10], k, prefix, _inkling2_state
+    )
 
 
 @pytest.mark.parametrize(
@@ -2267,6 +2299,21 @@ _CONTRACT_CASES = {
     "glm5_next": (GLM, _glm_contract, 3, "language_model."),
     "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model."),
     "inkling2": (INKLING2, _inkling2_contract, 7, ""),
+    # Looped: the helper takes the prelude (0-1) and core pass 0 (2-5).
+    "inkling2_loop": (
+        INKLING2_LOOP,
+        lambda: _inkling2_contract(
+            n_layers_per_attn_res_block=2,
+            loop_config={
+                "core_start": 2,
+                "core_end": 6,
+                "num_passes": 3,
+                "gate_rank": 4,
+            },
+        ),
+        6,
+        "",
+    ),
 }
 
 
